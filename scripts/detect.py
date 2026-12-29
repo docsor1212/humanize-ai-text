@@ -34,6 +34,45 @@ def _now_str():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+
+_BUILD_AUDIT_TIERS = {
+    "model_artifact": "硬信号", "chatbot": "硬信号", "cutoff": "硬信号",
+}
+
+
+def build_audit(r):
+    """AHA 可解释性审计（v6.8.0，局部化的多代理对抗假设审计）：
+    对每命中类给出依据/证据级别/反证（守卫豁免与上下文），附总览口径。
+    纯信息层——**不改评分/档位/退出码**；供 agent 交叉核对是否存在误判。
+    """
+    cats = r.get("categories") or {}
+    items = []
+    for cid, c in sorted(cats.items(),
+                         key=lambda kv: -(kv[1]["count"] * kv[1]["weight"])):
+        tier = next(("硬信号" for pre in _BUILD_AUDIT_TIERS
+                     if cid.startswith(pre)), None)
+        if tier is None:
+            tier = "密度信号" if cid in ("en_dash", "zh_dash", "en_paraopen",
+                                         "zh_paraopen", "zh_aifreq") else "词表/结构信号"
+        items.append({
+            "id": cid, "label": c.get("label", cid),
+            "count": c.get("count", 0), "weight": c.get("weight", 0),
+            "evidence_tier": tier,
+            "rationale": c.get("rationale", "（依据未登记，需人工复核）"),
+            "cross_check": ("本次扫描守卫共豁免 %d 处；余下命中需对照原文语境"
+                            % len(r.get("guards_applied") or []))
+                           if "jargon" in cid or "vocab" in cid
+                           else "对照原文逐句复核样本行号，确认非正当用法",
+        })
+    return {
+        "score": r["score"], "level": r["level"],
+        "critical_hit": r.get("critical_hit", False),
+        "guards_applied": len(r.get("guards_applied") or []),
+        "items": items,
+        "honest_note": "本地启发式风格审计，非任何官方检测分数；审计输出是复核线索而非判定结论",
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="写作风格特征自查（本地启发式）")
     _g_common = ap.add_argument_group("常用")
@@ -54,6 +93,9 @@ def main():
                          "不加本旗标则从头重建进度；请以与首跑相同的参数续跑"
                          "（进度只存结果不存参数，换参续跑会混口径）")
     _g_adv.add_argument("--review", help="生成结构化审稿报告（markdown）到此路径")
+    _g_adv.add_argument("--audit", action="store_true",
+                        help="AHA 可解释性审计层（v6.8.0）：逐命中类附依据/证据级别/守卫交叉核对；"
+                             "与 -j 同用输出 r['audit'] 数组；不改评分与退出码")
     _g_adv.add_argument("--pdf-min-confidence", choices=["高", "中", "低"], default="中",
                  help="PDF 最低置信度门闸（v3.3.0 引入；v3.8.0 起缺省=中）：低于阈值即拒收"
                       "并给处置建议——乱码形态的抽取不再混进报告；"
@@ -661,6 +703,8 @@ def main():
         sys.exit(0)
 
     if args.json:
+        if getattr(args, "audit", False):
+            r["audit"] = build_audit(r)
         print(json.dumps(r, ensure_ascii=False, indent=2))
         if args.exit_verdict:
             _d = _deg_exit(r)
@@ -669,6 +713,17 @@ def main():
         if _fu and r["score"] >= _fu:
             sys.exit(3)
         sys.exit(0)
+
+    if getattr(args, "audit", False):
+        _a = build_audit(r)
+        print("-" * 62)
+        print("可解释性审计（%d 类 · 守卫豁免 %d 处 · 不改评分）"
+              % (len(_a["items"]), _a["guards_applied"]))
+        for it in _a["items"][:10]:
+            print("  [%s] %s ×%d：%s" % (it["evidence_tier"], it["label"],
+                                        it["count"], it["rationale"][:90]))
+        print("  核对建议：" + (_a["items"][0]["cross_check"] if _a["items"] else "无命中，无需复核"))
+        print("  " + _a["honest_note"])
 
     # ---- 人类可读报告 ----
     lang_disp = {"zh": "中文", "en": "英文", "mix": "中英混合"}[r["lang"]]
