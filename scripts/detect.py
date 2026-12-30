@@ -73,6 +73,39 @@ def build_audit(r):
     }
 
 
+
+def _sentence_spans(sentence, lang="zh", lexicon=None, max_spans=12):
+    """SPEAR span 级证据（v6.9.0）：返回命中词/正则在该句内的字符跨度
+    [{"w","start","end","cat"}]；上限 max_spans 防长句膨胀。纯信息层——
+    不参与评分，供深改 agent 精确定位到字符级证据。
+    """
+    pats = hxt_core.load_patterns("en" if lang == "en" else "zh", extra=lexicon)
+    hits = []
+    for entry in pats.get("vocabulary", []):
+        w = entry["w"]
+        flags = 0 if lang != "en" else __import__("re").IGNORECASE
+        pat = __import__("re").escape(w) if lang != "en" else r"\b" + __import__("re").escape(w) + r"\b"
+        for m in __import__("re").finditer(pat, sentence, flags):
+            hits.append((m.start(), m.end(), m.group(0),
+                         entry.get("fam") or entry.get("alt") or "词表命中"))
+    for item in pats.get("regex_signals", []):
+        if item.get("cat") == "markdown":
+            continue
+        for m in item["_re"].finditer(sentence):
+            hits.append((m.start(), m.end(), m.group(0)[:40], item.get("cat", "正则信号")))
+    hits.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    out, seen = [], set()
+    for s, e, w, cat in hits:
+        key = (s, e, cat)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"w": w, "start": s, "end": e, "cat": cat})
+        if len(out) >= max_spans:
+            break
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="写作风格特征自查（本地启发式）")
     _g_common = ap.add_argument_group("常用")
@@ -615,7 +648,8 @@ def main():
                 "i": _i, "score": _sr["score"], "level": _sr["level"],
                 "top": _cats[0][1]["label"] if _cats else "",
                 "hits": sum(c["count"] for _, c in _cats),
-                "text": _s[:60]})
+                "text": _s[:60],
+                "spans": _sentence_spans(_s, _sr["lang"], getattr(args, "lexicon", None))})
         if len(_sents) > _cap:
             print("[提示] --sentences 句数上限 %d（实际 %d 句，仅归因前 %d 句；"
                   "长文建议先按章节拆分）" % (_cap, len(_sents), _cap), file=sys.stderr)
@@ -629,10 +663,12 @@ def main():
             try:
                 with open(args.csv, "w", encoding="utf-8-sig", newline="") as cf:
                     _w = _csv.writer(cf)
-                    _w.writerow(["i", "score", "level", "top", "hits", "text"])
+                    _w.writerow(["i", "score", "level", "top", "hits", "text", "spans"])
                     for _row in sent_rows:
+                        _sp = ";".join("%s@%d-%d" % (x["w"], x["start"], x["end"])
+                                       for x in (_row.get("spans") or [])[:6])
                         _w.writerow([_row["i"], _row["score"], _row["level"],
-                                     _row["top"], _row["hits"], _row["text"]])
+                                     _row["top"], _row["hits"], _row["text"], _sp])
                 print("逐句归因 CSV 已写入 %s（%d 行）" % (args.csv, len(sent_rows)),
                       file=sys.stderr)
             except OSError as e:
